@@ -87,6 +87,29 @@ def _is_trash(path: str) -> bool:
     return any(part == TRASH_DIRNAME for part in norm.split("/"))
 
 
+def _path_has_prefix(path: str, prefix: str) -> bool:
+    """按路径分量判断前缀（兼容 Windows 反斜杠），避免 /work 命中 /workshop。"""
+    p = path.replace("\\", "/").rstrip("/")
+    a = prefix.replace("\\", "/").rstrip("/")
+    if not a:
+        return True
+    return p == a or p.startswith(a + "/")
+
+
+def _scan_roots_meta() -> list:
+    """读取 scan 记录的多根目录；兼容旧版本只有单个 scan_root 的索引。"""
+    raw = _get_meta("scan_roots")
+    if raw:
+        try:
+            v = json.loads(raw)
+        except (ValueError, TypeError):
+            v = None
+        if isinstance(v, list) and v:
+            return [str(x) for x in v if x]
+    r = _get_meta("scan_root")
+    return [r] if r else []
+
+
 # --------------------------------------------------------------------------- #
 # scan：递归扫描 + 计算 md5
 # --------------------------------------------------------------------------- #
@@ -100,68 +123,84 @@ def _md5_of(path: str) -> str:
 
 
 def cmd_scan(args):
-    root = str(Path(args.root).resolve())
-    if not os.path.isdir(root):
-        raise SystemExit(f"[ERROR] 目录不存在或不是目录: {root}")
+    roots = []
+    for raw in (args.root if isinstance(args.root, (list, tuple)) else [args.root]):
+        root = str(Path(raw).resolve())
+        if not os.path.isdir(root):
+            raise SystemExit(f"[ERROR] 目录不存在或不是目录: {root}")
+        if root not in roots:
+            roots.append(root)
     min_size = args.min_size
 
     con = db()
-    con.execute("DELETE FROM files")
+    # 只清理本次扫描根下的旧索引；多个下载目录可以累积在同一个库里
+    for root in roots:
+        if root == os.sep:                 # 扫描整盘/根目录：匹配所有绝对路径
+            prefix = root
+        else:
+            prefix = root.rstrip(os.sep) + os.sep
+        con.execute(
+            "DELETE FROM files WHERE path = ? OR substr(path, 1, ?) = ?",
+            (root, len(prefix), prefix),
+        )
+    con.commit()
     _set_meta(con, "scan_status", "running")
     cur = con.cursor()
 
-    print(f"[scan] root={root}  最小文件={min_size} 字节（小于此值不参与去重）")
+    print(f"[scan] roots={roots}  最小文件={min_size} 字节（小于此值不参与去重）")
     total, hashed, skipped, errors = 0, 0, 0, 0
     t0 = time.time()
 
-    def walk():
+    def walk(root):
         for dirpath, dirnames, filenames in os.walk(root):
             # 剪枝：回收目录（以及任何名为 _dedupe_trash 的子目录）不进索引
             dirnames[:] = [d for d in dirnames if d != TRASH_DIRNAME]
             yield dirpath, filenames
 
     rows = []
-    for dirpath, filenames in walk():
-        for name in filenames:
-            total += 1
-            p = os.path.join(dirpath, name)
-            try:
-                st = os.stat(p)
-            except OSError as e:
-                errors += 1
-                print(f"  [跳过] stat 失败 {p}: {e}")
-                continue
-            if not os.path.isfile(p):   # 符号链接指向目录等异常情况
-                skipped += 1
-                continue
-            if st.st_size < min_size:
-                skipped += 1
-                continue
-            try:
-                md5 = _md5_of(p)
-            except OSError as e:
-                errors += 1
-                print(f"  [跳过] 读取失败 {p}: {e}")
-                continue
-            hashed += 1
-            rows.append((p, st.st_size, md5, st.st_mtime, int(time.time())))
-            if hashed % 200 == 0:
-                cur.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)", rows)
-                con.commit()
-                rows = []
-                print(f"  已哈希 {hashed} 个文件（跳过 {skipped}，错误 {errors}，"
-                      f"用时 {time.time() - t0:.0f}s）")
+    for root in roots:
+        for dirpath, filenames in walk(root):
+            for name in filenames:
+                total += 1
+                p = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(p)
+                except OSError as e:
+                    errors += 1
+                    print(f"  [跳过] stat 失败 {p}: {e}")
+                    continue
+                if not os.path.isfile(p):   # 符号链接指向目录等异常情况
+                    skipped += 1
+                    continue
+                if st.st_size < min_size:
+                    skipped += 1
+                    continue
+                try:
+                    md5 = _md5_of(p)
+                except OSError as e:
+                    errors += 1
+                    print(f"  [跳过] 读取失败 {p}: {e}")
+                    continue
+                hashed += 1
+                rows.append((p, st.st_size, md5, st.st_mtime, int(time.time())))
+                if hashed % 200 == 0:
+                    cur.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)", rows)
+                    con.commit()
+                    rows = []
+                    print(f"  已哈希 {hashed} 个文件（跳过 {skipped}，错误 {errors}，"
+                          f"用时 {time.time() - t0:.0f}s）")
     if rows:
         cur.executemany("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?)", rows)
         con.commit()
 
     _set_meta(con, "scan_status", "done")
-    _set_meta(con, "scan_root", root)
+    _set_meta(con, "scan_roots", json.dumps(roots, ensure_ascii=False))
+    _set_meta(con, "scan_root", roots[0])   # 兼容旧逻辑：默认回收目录仍取第一个根
     _set_meta(con, "scan_finished_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     con.close()
     print(f"[scan 完成] 共 {total} 个文件，参与去重 {hashed}，跳过 {skipped}，错误 {errors}，"
           f"用时 {time.time() - t0:.0f}s")
-    print(f"[scan 完成] 索引 → {DB_FILE}\n")
+    print(f"[scan 完成] 扫描根 {roots}，索引 → {DB_FILE}\n")
 
 
 # --------------------------------------------------------------------------- #
@@ -190,6 +229,10 @@ def cmd_plan(args):
     if status is None:
         print("[plan] 提示: 索引未记录扫描状态，无法确认是否完整")
 
+    roots = _scan_roots_meta()
+    if roots:
+        print(f"[plan] 扫描根: {', '.join(roots)}")
+
     con = db()
     rows = con.execute("SELECT path, size, md5, mtime FROM files WHERE size>=?", (min_size,)).fetchall()
     con.close()
@@ -215,11 +258,12 @@ def cmd_plan(args):
         path, size, md5, mtime = r
         depth = path.count("\\") + path.count("/")
         if strategy == "by_path" and keep_paths:
-            hit = 0 if any(path.startswith(p) for p in keep_paths) else 1
-            return (hit, depth, mtime)
+            hit = 0 if any(_path_has_prefix(path, p) for p in keep_paths) else 1
+            return (hit, depth, mtime, path.replace("\\", "/"))
         if strategy == "oldest":
-            return (mtime, depth)
-        return (depth, mtime)   # shallow 默认：路径越浅越先；同层按 mtime 最早
+            return (mtime, depth, path.replace("\\", "/"))
+        # shallow 默认：路径越浅越先；同层按 mtime 最早；最后用 path 保证确定性
+        return (depth, mtime, path.replace("\\", "/"))
 
     plan_path = args.out or PLAN_FILE
     total_size = 0
@@ -316,12 +360,29 @@ def _dest_path(trash_dir: str, src: str, md5: str) -> str:
     return cand
 
 
+def _trash_dir_for(path: str, roots: list, fallback: str) -> str:
+    """默认回收目录跟随文件所属的扫描根，保证同盘移动是瞬时改名。"""
+    best = None
+    for r in roots:
+        if _path_has_prefix(path, r) and (best is None or len(r) > len(best)):
+            best = r
+    return os.path.join(best, TRASH_DIRNAME) if best else fallback
+
+
 def cmd_apply(args):
     plan_path = args.plan
     if not os.path.exists(plan_path):
         raise SystemExit(f"[ERROR] 找不到 plan 文件 {plan_path}")
 
-    rows = list(csv.DictReader(open(plan_path, encoding="utf-8-sig")))
+    # 清理上一轮失败清单，避免残留误导
+    if FAILED_FILE.exists():
+        try:
+            FAILED_FILE.unlink()
+        except OSError:
+            pass
+
+    with open(plan_path, encoding="utf-8-sig") as fp:
+        rows = list(csv.DictReader(fp))
     dups = [r for r in rows if r["action"] == "DUPLICATE"]
     if not dups:
         print("[apply] 没有 DUPLICATE 行，退出。")
@@ -338,13 +399,16 @@ def cmd_apply(args):
     pending = [it for it in items if it["path"] not in done]
 
     if args.mode == "move":
-        trash_dir = args.move_to
-        if not trash_dir:
-            scan_root = _get_meta("scan_root")
-            # 默认放在扫描根目录下的 _dedupe_trash：同盘符移动是瞬时改名，且位置直观
-            trash_dir = os.path.join(scan_root, TRASH_DIRNAME) if scan_root else \
-                str(Path(plan_path).resolve().parent.parent / TRASH_DIRNAME)
-        print(f"[apply] 回收目录 = {trash_dir}（文件只是移动，可随时搬回还原）")
+        trash_dir_arg = args.move_to
+        scan_roots = _scan_roots_meta()
+        fallback_trash = os.path.join(str(Path(plan_path).resolve().parent.parent), TRASH_DIRNAME)
+        if trash_dir_arg:
+            print(f"[apply] 回收目录 = {trash_dir_arg}（文件只是移动，可随时搬回还原）")
+        elif scan_roots:
+            print(f"[apply] 回收目录 = 各扫描根下的 {TRASH_DIRNAME}/"
+                  f"（扫描根: {', '.join(scan_roots)}）")
+        else:
+            print(f"[apply] 回收目录 = {fallback_trash}")
     else:
         print("[apply] ⚠ 硬删除！Windows 下 os.remove 不进回收站，删了就找不回来")
 
@@ -364,9 +428,6 @@ def cmd_apply(args):
     if confirm != "YES":
         print("[apply] 已取消。")
         return
-
-    if args.mode == "move":
-        os.makedirs(trash_dir, exist_ok=True)
 
     ok_n, failed, changed, already_n = 0, [], [], 0
 
@@ -393,6 +454,9 @@ def cmd_apply(args):
             for it in valid:
                 try:
                     if args.mode == "move":
+                        trash_dir = trash_dir_arg or _trash_dir_for(
+                            it["path"], scan_roots, fallback_trash)
+                        os.makedirs(trash_dir, exist_ok=True)
                         dest = _dest_path(trash_dir, it["path"], it["md5"])
                         shutil.move(it["path"], dest)
                         it["dest"] = dest
@@ -416,7 +480,8 @@ def cmd_apply(args):
         print(f"[apply] 失败/已变化明细 → {FAILED_FILE}")
         print("[apply] 失败的修复原因后重跑同一命令即可续传（已成功的不会重复处理）")
     if args.mode == "move":
-        print(f"提示：确认无误后可手动清空 {trash_dir} 释放空间。\n")
+        target = trash_dir_arg if trash_dir_arg else f"各扫描根下的 {TRASH_DIRNAME}/"
+        print(f"提示：确认无误后可手动清空 {target} 释放空间。\n")
 
 
 # --------------------------------------------------------------------------- #
@@ -430,6 +495,7 @@ def build_parser():
         epilog=(
             "示例：\n"
             "  pan-cleaner local scan D:\\photos        # 扫描并计算 md5\n"
+            "  pan-cleaner local scan D:\\photos D:\\Downloads  # 多个下载目录进同一索引\n"
             "  pan-cleaner local scan D:\\photos --min-size 10485760\n"
             "  pan-cleaner local plan                   # 生成去重计划\n"
             "  pan-cleaner local apply data/local/dedupe_plan.csv --mode move\n"
@@ -438,8 +504,8 @@ def build_parser():
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("scan", help="递归扫描本地目录 → SQLite（自动忽略 _dedupe_trash 目录）")
-    sp.add_argument("root", help="要扫描的本地目录")
+    sp = sub.add_parser("scan", help="递归扫描本地目录 → SQLite（可一次传多个根目录，自动忽略 _dedupe_trash）")
+    sp.add_argument("root", nargs="+", help="要扫描的本地目录，可传多个（索引会累积）")
     sp.add_argument("--min-size", type=int, default=1 << 20,
                     help="小于此字节数的文件不参与去重（默认 1MB）")
 
@@ -477,7 +543,7 @@ def main(argv=None):
             "apply": cmd_apply,
         }[args.cmd](args)
     except KeyboardInterrupt:
-        print("\n[interrupted] 已中止。")
+        print("\n[interrupted] 已中止；已成功的批次已记录，请查看上方输出")
         sys.exit(130)
 
 

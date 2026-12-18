@@ -67,7 +67,8 @@ if __name__ == "__main__":
                 fp.write(f"SystemExit: {e.code.strip()}\n")
         raise
     except KeyboardInterrupt:
-        print("\n[中断] 用户取消，未完成的部分不会生效")
+        print("\n[中断] 命令已停止：scan 会保留上次索引；apply 已确认成功的批次已写入 journal，"
+              "未执行的不会继续")
         sys.exit(130)
     except Exception:
         log_file = LOG_DIR / f"pan-cleaner_{datetime.now():%Y%m%d}.log"
