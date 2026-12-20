@@ -577,5 +577,226 @@ class VsLocalTest(unittest.TestCase):
                                              dry_run=True, allow_delete_local_covered=False))
 
 
+class BaiduMergePlanTest(unittest.TestCase):
+    """merge-plan：只读对比两个目录，验证 CSV 动作与安全校验。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self._saved = (baidu._list_tree, baidu._authorized_paths)
+        baidu._authorized_paths = lambda: []      # 全盘授权
+        self.trees = {}
+        baidu._list_tree = lambda root: self.trees.get(root, [])
+
+    def tearDown(self):
+        baidu._list_tree, baidu._authorized_paths = self._saved
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _dir(path, fs_id):
+        return dict(path=path, fs_id=fs_id, size=0, md5="", isdir=1)
+
+    @staticmethod
+    def _file(path, fs_id, size, md5):
+        return dict(path=path, fs_id=fs_id, size=size, md5=md5, isdir=0)
+
+    def _run(self, source="/s", target="/t", on_conflict="skip"):
+        out = self.dir / "merge.csv"
+        text = _quiet(baidu.cmd_merge_plan, Namespace(
+            source=source, target=target, out=str(out), on_conflict=on_conflict))
+        with open(out, encoding="utf-8-sig") as fp:
+            rows = list(csv.DictReader(fp))
+        return text, rows
+
+    def test_structure_aligned_same_content_skipped(self):
+        self.trees["/s"] = [self._dir("/s/d", 10), self._file("/s/d/a.bin", 11, 5, "m")]
+        self.trees["/t"] = [self._dir("/t/d", 20), self._file("/t/d/a.bin", 21, 5, "m")]
+        text, rows = self._run()
+        self.assertEqual([r["action"] for r in rows], ["SKIP_SAME"])
+        self.assertEqual(rows[0]["relative_path"], "d/a.bin")
+        self.assertIn("SKIP_SAME=1", text)
+        # 用户要求的字段必须存在
+        for key in ("relative_path", "source_path", "target_path", "size", "md5", "action", "reason"):
+            self.assertIn(key, rows[0])
+
+    def test_source_only_dirs_created_and_files_moved(self):
+        self.trees["/s"] = [
+            self._dir("/s/new", 10),
+            self._file("/s/new/x.bin", 11, 3, "x"),
+        ]
+        self.trees["/t"] = []
+        _text, rows = self._run()
+        self.assertEqual([r["action"] for r in rows], ["MKDIR", "MOVE"])
+        self.assertEqual(rows[0]["relative_path"], "new")
+        self.assertEqual(rows[0]["target_path"], "/t/new")
+        self.assertEqual(rows[1]["relative_path"], "new/x.bin")
+        self.assertEqual(rows[1]["target_path"], "/t/new/x.bin")
+        self.assertEqual(rows[1]["source_path"], "/s/new/x.bin")
+
+    def test_conflict_default_skip_and_rename(self):
+        self.trees["/s"] = [self._file("/s/d/a.bin", 11, 5, "aaa")]
+        self.trees["/t"] = [self._file("/t/d/a.bin", 21, 5, "bbb")]
+
+        text, rows = self._run()
+        self.assertEqual([r["action"] for r in rows], ["CONFLICT"])
+        self.assertIn("默认不覆盖", rows[0]["reason"])
+        self.assertIn("CONFLICT=1", text)
+
+        _text, rows = self._run(on_conflict="rename")
+        self.assertEqual([r["action"] for r in rows], ["RENAME"])
+        self.assertEqual(rows[0]["target_path"], "/t/d/a__merged.bin")
+        self.assertEqual(rows[0]["target_fs_id"], "21")
+        self.assertEqual(rows[0]["target_md5"], "bbb")
+
+    def test_rename_long_chinese_name_stays_within_byte_limit(self):
+        long_name = "很长的中文文件名" * 20 + ".mkv"
+        rel = "相册/" + long_name
+        self.trees["/s"] = [self._file("/s/" + rel, 11, 5, "aaa")]
+        self.trees["/t"] = [self._file("/t/" + rel, 21, 5, "bbb")]
+        _text, rows = self._run(on_conflict="rename")
+        name = rows[0]["target_path"].rsplit("/", 1)[-1]
+        self.assertIn("__merged", name)
+        self.assertTrue(name.endswith(".mkv"))
+        self.assertLessEqual(len(name.encode("utf-8")), 250)
+
+    def test_nested_and_same_roots_rejected(self):
+        out = self.dir / "x.csv"
+        for source, target in (("/s", "/s/sub"), ("/s/sub", "/s"), ("/s", "/s")):
+            with self.assertRaises(SystemExit):
+                _quiet(baidu.cmd_merge_plan, Namespace(
+                    source=source, target=target, out=str(out), on_conflict="skip"))
+
+
+class BaiduMergeApplyTest(unittest.TestCase):
+    """merge-apply：dry-run、移动复核、journal、幂等与空目录清理。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self._saved = (baidu.FAILED_FILE, baidu.JOURNAL_FILE, baidu.time.sleep,
+                       baidu._authorized_paths, baidu._filemetas, baidu._filemanager,
+                       baidu._ensure_dir, baidu._list_tree)
+        baidu.FAILED_FILE = self.dir / "failed.csv"
+        baidu.JOURNAL_FILE = self.dir / "journal.jsonl"
+        baidu.time.sleep = lambda *_: None
+        baidu._authorized_paths = lambda: []
+        baidu._ensure_dir = lambda path: None
+        baidu._list_tree = lambda root: []
+        self.state = {}
+        self.move_calls = []
+        baidu._filemetas = lambda ids: {
+            i: dict(self.state[i]) for i in ids if i in self.state
+        }
+        baidu._filemanager = self._fake_manager
+
+    def tearDown(self):
+        (baidu.FAILED_FILE, baidu.JOURNAL_FILE, baidu.time.sleep,
+         baidu._authorized_paths, baidu._filemetas, baidu._filemanager,
+         baidu._ensure_dir, baidu._list_tree) = self._saved
+        self.tmp.cleanup()
+
+    def _fake_manager(self, opera, items, ondup=None):
+        self.move_calls.append((opera, ondup, [it["fs_id"] for it in items]))
+        if opera == "move":
+            for it in items:
+                self.state[it["fs_id"]]["path"] = it["target_path"]
+        elif opera == "delete":
+            for it in items:
+                self.state.pop(it["fs_id"], None)
+        return list(items), []
+
+    def _write_plan(self, rows):
+        p = self.dir / "plan.csv"
+        with open(p, "w", newline="", encoding="utf-8-sig") as fp:
+            w = csv.DictWriter(fp, fieldnames=list(baidu.MERGE_FIELDS))
+            w.writeheader()
+            for r in rows:
+                w.writerow({k: r.get(k, "") for k in baidu.MERGE_FIELDS})
+        return p
+
+    @staticmethod
+    def _move_row(rel="d/a.bin", source="/s", target="/t", fs_id=11, size=5, md5="m",
+                  action="MOVE", target_path=None, target_fs_id=0,
+                  target_size=0, target_md5=""):
+        return dict(
+            relative_path=rel,
+            source_path=f"{source}/{rel}",
+            target_path=target_path or f"{target}/{rel}",
+            size=str(size), md5=md5, action=action, reason="test",
+            source_fs_id=str(fs_id), target_fs_id=str(target_fs_id),
+            target_size=str(target_size), target_md5=target_md5,
+            source_root=source, target_root=target,
+        )
+
+    def _args(self, plan, dry_run=False, remove_empty_dirs=False):
+        return Namespace(plan=str(plan), dry_run=dry_run,
+                         remove_empty_dirs=remove_empty_dirs)
+
+    def test_dry_run_does_not_move(self):
+        plan = self._write_plan([self._move_row()])
+        self.state = {11: dict(fs_id=11, path="/s/d/a.bin", size=5, md5="m")}
+        baidu._filemanager = lambda *a, **k: self.fail("dry-run 不应调用 filemanager")
+        text = _quiet(baidu.cmd_merge_apply, self._args(plan, dry_run=True))
+        self.assertIn("可移动 1 个", text)
+        self.assertEqual(self.state[11]["path"], "/s/d/a.bin")
+        self.assertFalse(baidu.JOURNAL_FILE.exists())
+        self.assertFalse(baidu.FAILED_FILE.exists())
+
+    def test_move_confirmed_and_rerun_idempotent(self):
+        plan = self._write_plan([self._move_row()])
+        self.state = {11: dict(fs_id=11, path="/s/d/a.bin", size=5, md5="m")}
+
+        with mock.patch.object(builtins, "input", lambda *_: "YES"):
+            _quiet(baidu.cmd_merge_apply, self._args(plan))
+        self.assertEqual(self.state[11]["path"], "/t/d/a.bin")
+        self.assertEqual(len(self.move_calls), 1)
+        journal = baidu.JOURNAL_FILE.read_text(encoding="utf-8")
+        self.assertIn('"fs_id": 11', journal)
+        self.assertIn('"target_path": "/t/d/a.bin"', journal)
+
+        # 重跑：源 fs_id 已在 target_path，应识别为已合并，不再移动
+        with mock.patch.object(builtins, "input", lambda *_: "YES"):
+            text = _quiet(baidu.cmd_merge_apply, self._args(plan))
+        self.assertEqual(len(self.move_calls), 1)
+        self.assertIn("之前已合并 1", text)
+        self.assertEqual(len(baidu.JOURNAL_FILE.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_unconfirmed_move_not_journaled(self):
+        plan = self._write_plan([self._move_row()])
+        self.state = {11: dict(fs_id=11, path="/s/d/a.bin", size=5, md5="m")}
+        baidu._filemanager = lambda opera, items, ondup=None: (list(items), [])   # 假成功但不移动
+        with mock.patch.object(builtins, "input", lambda *_: "YES"):
+            with self.assertRaises(RuntimeError):
+                _quiet(baidu.cmd_merge_apply, self._args(plan))
+        self.assertFalse(baidu.JOURNAL_FILE.exists())
+        self.assertTrue(baidu.FAILED_FILE.exists())
+
+    def test_conflict_only_plan_is_noop(self):
+        plan = self._write_plan([self._move_row(
+            action="CONFLICT", fs_id=0, target_fs_id=21,
+            target_size=5, target_md5="bbb", md5="aaa")])
+        baidu._filemanager = lambda *a, **k: self.fail("冲突行不应执行")
+        text = _quiet(baidu.cmd_merge_apply, self._args(plan))
+        self.assertIn("没有可执行行", text)
+
+    def test_remove_empty_source_dirs(self):
+        plan = self._write_plan([self._move_row()])
+        self.state = {11: dict(fs_id=11, path="/s/d/a.bin", size=5, md5="m")}
+        baidu._list_tree = lambda root: [dict(path="/s/d", fs_id=10, size=0, md5="", isdir=1)]
+        with mock.patch.object(builtins, "input", lambda *_: "YES"):
+            text = _quiet(baidu.cmd_merge_apply, self._args(plan, remove_empty_dirs=True))
+        self.assertIn("删除 1 个", text)
+        self.assertNotIn(10, self.state)
+        journal = baidu.JOURNAL_FILE.read_text(encoding="utf-8")
+        self.assertIn('"mode": "merge-rmdir"', journal)
+
+    def test_nested_plan_rejected(self):
+        plan = self._write_plan([self._move_row(
+            rel="a.bin", source="/s", target="/s/sub",
+            target_path="/s/sub/a.bin")])
+        with self.assertRaises(SystemExit):
+            _quiet(baidu.cmd_merge_apply, self._args(plan, dry_run=True))
+
+
 if __name__ == "__main__":
     unittest.main()
