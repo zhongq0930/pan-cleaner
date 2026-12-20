@@ -10,6 +10,8 @@ baidu.py —— 百度网盘 Provider（pan-cleaner，走开放平台 Xpan API�
   scan     递归扫描 BD_ROOT，把文件元数据写入本地 SQLite
   plan     基于本地索引生成去重计划 CSV（默认 dry-run，不改网盘）
   apply    读 plan CSV，用 move（软删除）或 delete（硬删）执行
+  merge-plan   对比同账号下两个目录，生成合并计划 CSV
+  merge-apply  读 merge 计划 CSV，把 source 中的文件 move 到 target 对应路径
 
 所有 token 和扫描结果都保存在 ./data 目录。
 删除/移动前务必先跑 plan 看报告，apply 会要求二次确认。
@@ -766,18 +768,22 @@ def cmd_plan(args):
 _BODY_KEYS = {"move": ("path", "dest", "newname"), "delete": ("path",)}
 
 
-def _filemanager(opera: str, filelist: list[dict]) -> tuple[list[dict], list[tuple[dict, object]]]:
+def _filemanager(opera: str, filelist: list[dict], ondup: str = None) -> tuple[list[dict], list[tuple[dict, object]]]:
     """filemanager 批量操作，每批 50 条；POST 表单传 filelist，避免 GET URL 超长 (414)。
 
     返回 (成功项, [(失败项, errno)])。errno 12 表示批量部分失败，按 info 逐条判定；
     整批级错误（参数/鉴权等）直接抛出。注意返回值不可全信：实测 move 到授权目录之外时，
     文件移成功但每条都报 -9，所以调用方要用 _confirm_applied 核实。
+
+    ondup: 仅 move 使用。传 "fail" 时目标已存在会报错而不是覆盖（merge 用）。
     """
     keys = _BODY_KEYS[opera]
     ok_all, bad_all = [], []
     for chunk in (filelist[i:i+50] for i in range(0, len(filelist), 50)):
         body = [{k: it[k] for k in keys} for it in chunk]
         params = {"method": "filemanager", "opera": opera, "async": 0}
+        if ondup:
+            params["ondup"] = ondup
         data = {"filelist": json.dumps(body, ensure_ascii=False)}
         resp = _request("POST", XPAN_FILE, params=params, data=data, ok_errnos=(12,))
 
@@ -1236,6 +1242,655 @@ def cmd_apply(args):
 
 
 # --------------------------------------------------------------------------- #
+# 目录合并：merge-plan / merge-apply
+# --------------------------------------------------------------------------- #
+
+MERGE_PLAN_FILE = DATA / "merge_plan.csv"   # 默认合并计划路径（可用 --out 覆盖）
+MERGE_REQUIRED = ("relative_path", "source_path", "target_path", "size", "md5", "action", "reason")
+MERGE_ACTIONS = ("MKDIR", "MOVE", "RENAME", "SKIP_SAME", "CONFLICT")
+MERGE_EXEC_ACTIONS = ("MKDIR", "MOVE", "RENAME")
+MERGE_FIELDS = MERGE_REQUIRED + (
+    "source_fs_id", "target_fs_id", "target_size", "target_md5", "source_root", "target_root",
+)
+
+
+def _list_tree(root: str) -> list[dict]:
+    """递归列出 root 下全部条目（listall 自动分页，间隔同 scan）。"""
+    items, start = [], 0
+    while True:
+        data = _listall(root, start=start, limit=1000)
+        items.extend(data.get("list") or [])
+        if int(data.get("has_more") or 0) != 1:
+            break
+        cursor = data.get("cursor")
+        if cursor is None:
+            raise RuntimeError("[API ERROR] has_more=1 但响应缺少 cursor")
+        start = cursor
+        time.sleep(7)  # 官方建议 listall 每分钟不超过 8–10 次
+    return items
+
+
+def _merge_rel(path: str, root: str) -> str:
+    """把绝对路径转成相对 root 的路径；不在 root 下返回空串。"""
+    p, r = _norm_remote_path(path), _norm_remote_path(root)
+    if r == "/":
+        return p.lstrip("/")
+    if p == r:
+        return ""
+    return p[len(r) + 1:] if p.startswith(r + "/") else ""
+
+
+def _merge_index(items: list[dict], root: str) -> dict[str, dict]:
+    """构建 {相对路径: listall 条目}；回收目录内容一律不参与合并。"""
+    index = {}
+    for it in items:
+        p = _norm_remote_path(it.get("path") or "")
+        if not p or _is_trash(p):
+            continue
+        rel = _merge_rel(p, root)
+        if rel:
+            index[rel] = it
+    return index
+
+
+def _merge_roots(source: str, target: str) -> tuple[str, str]:
+    """合并安全校验：非根、不相同、不嵌套、都在授权目录内。"""
+    s, t = _norm_remote_path(source), _norm_remote_path(target)
+    if s == "/" or t == "/":
+        raise SystemExit("[ERROR] merge 的 source/target 不能是网盘根目录 /，请指定具体目录")
+    if s == t:
+        raise SystemExit(f"[ERROR] source 与 target 不能相同: {s}")
+    if _path_has_prefix(s, t) or _path_has_prefix(t, s):
+        raise SystemExit(f"[ERROR] source 与 target 不能互相嵌套: {s} / {t}")
+    paths = _authorized_paths()
+    if not _is_full_scope(paths):
+        for label, p in (("source", s), ("target", t)):
+            if not _path_in_scope(p, paths):
+                raise SystemExit(
+                    f"[ERROR] {label} {p} 不在授权目录内（{', '.join(paths)}）\n"
+                    f"[ERROR] 请重新 auth 选择「全盘授权」，或改用授权目录下的路径"
+                )
+    return s, t
+
+
+def _merge_same_content(sit: dict, tit: dict) -> bool:
+    """size 相同且 md5 非空且一致，才认为内容一致。"""
+    smd5, tmd5 = sit.get("md5") or "", tit.get("md5") or ""
+    return (
+        int(sit.get("size", 0) or 0) == int(tit.get("size", 0) or 0)
+        and bool(smd5) and smd5 == tmd5
+    )
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节数截断，避免中文/长文件名超长；不会截断半个字符。"""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", "ignore")
+
+
+def _merge_rename_rel(rel: str, taken: set) -> str:
+    """为冲突文件生成 target 下不重名的新相对路径，如 a__merged.mkv。"""
+    if "/" in rel:
+        parent, name = rel.rsplit("/", 1)
+        prefix = parent + "/"
+    else:
+        prefix, name = "", rel
+    stem, ext = os.path.splitext(name)
+    ext_b = ext.encode("utf-8")
+    for i in range(1, 10000):
+        tag = "__merged" if i == 1 else f"__merged{i}"
+        # 百度文件名上限按字节计，留出 tag + 扩展名后截断主名
+        head = _truncate_utf8(stem, 250 - len(ext_b) - len(tag.encode("utf-8")))
+        cand = prefix + head + tag + ext
+        if cand.lower() not in taken:
+            taken.add(cand.lower())
+            return cand
+    raise SystemExit(f"[ERROR] 无法为 {rel} 生成不冲突的新文件名")
+
+
+def _merge_row(source, target, rel, action, reason, sitem=None, titem=None, target_rel=None):
+    """构造一行计划；source/target 为已校验的绝对根目录。"""
+    t_rel = target_rel or rel
+    return {
+        "relative_path": rel,
+        "source_path": f"{source}/{rel}",
+        "target_path": f"{target}/{t_rel}",
+        "size": int((sitem or {}).get("size", 0) or 0),
+        "md5": (sitem or {}).get("md5") or "",
+        "action": action,
+        "reason": reason,
+        "source_fs_id": int((sitem or {}).get("fs_id", 0) or 0),
+        "target_fs_id": int((titem or {}).get("fs_id", 0) or 0),
+        "target_size": int((titem or {}).get("size", 0) or 0),
+        "target_md5": (titem or {}).get("md5") or "",
+        "source_root": source,
+        "target_root": target,
+    }
+
+
+def cmd_merge_plan(args):
+    source, target = _merge_roots(args.source, args.target)
+    on_conflict = getattr(args, "on_conflict", None) or "skip"
+
+    try:
+        src = _merge_index(_list_tree(source), source)
+    except RuntimeError as e:
+        raise SystemExit(f"[ERROR] 无法列出 source {source}: {e}")
+    try:
+        tgt = _merge_index(_list_tree(target), target)
+    except RuntimeError as e:
+        raise SystemExit(f"[ERROR] 无法列出 target {target}: {e}")
+
+    print(f"[merge-plan] source={source}（{len(src)} 项）  target={target}（{len(tgt)} 项）")
+    print(f"[merge-plan] 同名冲突策略 = {on_conflict}（默认 skip，不覆盖）")
+
+    rels = sorted(set(src) | set(tgt), key=lambda r: (r.count("/"), r))
+    taken = {r.lower() for r in tgt}
+    rows = []
+
+    for rel in rels:
+        sit, tit = src.get(rel), tgt.get(rel)
+        s_dir = bool(sit and int(sit.get("isdir") or 0) == 1)
+        t_dir = bool(tit and int(tit.get("isdir") or 0) == 1)
+
+        if sit and not tit:
+            if s_dir:
+                rows.append(_merge_row(source, target, rel, "MKDIR",
+                                       "仅 source 存在的目录，在 target 下创建", sit))
+            else:
+                rows.append(_merge_row(source, target, rel, "MOVE",
+                                       "仅 source 存在的文件，移动到 target 对应路径", sit))
+            continue
+
+        if sit and tit:
+            if s_dir and t_dir:
+                continue   # 两边都是目录，结构已对齐
+            if s_dir != t_dir:
+                rows.append(_merge_row(source, target, rel, "CONFLICT",
+                                       "同相对路径下类型不一致（目录/文件）", sit, tit))
+                continue
+            # 两边都是文件
+            if _merge_same_content(sit, tit):
+                rows.append(_merge_row(source, target, rel, "SKIP_SAME",
+                                       "size+md5 一致，跳过（source 副本保留）", sit, tit))
+            elif not (sit.get("md5") and tit.get("md5")):
+                reason = "缺少 md5，无法确认内容一致"
+                if on_conflict == "rename":
+                    new_rel = _merge_rename_rel(rel, taken)
+                    rows.append(_merge_row(source, target, rel, "RENAME",
+                                           reason + "，改名保留两份", sit, tit, new_rel))
+                else:
+                    rows.append(_merge_row(source, target, rel, "CONFLICT",
+                                           reason + "，默认不覆盖", sit, tit))
+            elif on_conflict == "rename":
+                new_rel = _merge_rename_rel(rel, taken)
+                rows.append(_merge_row(source, target, rel, "RENAME",
+                                       "同名不同内容，改名后保留两份", sit, tit, new_rel))
+            else:
+                rows.append(_merge_row(source, target, rel, "CONFLICT",
+                                       "同名不同内容，默认不覆盖，需人工处理", sit, tit))
+            continue
+
+        # target 独有的文件/目录：合并方向是 source → target，保留不动，不写计划行
+
+    out = Path(getattr(args, "out", None) or MERGE_PLAN_FILE)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "w", newline="", encoding="utf-8-sig") as fp:
+        w = csv.DictWriter(fp, fieldnames=list(MERGE_FIELDS))
+        w.writeheader()
+        w.writerows(rows)
+
+    counts = Counter(r["action"] for r in rows)
+    move_bytes = sum(r["size"] for r in rows if r["action"] in ("MOVE", "RENAME"))
+    detail = "  ".join(f"{a}={counts[a]}" for a in MERGE_ACTIONS if counts.get(a))
+    print(f"[merge-plan] 计划 {len(rows)} 行：{detail or '无差异'}")
+    print(f"[merge-plan] 待移动 ≈ {_fmt_size(move_bytes)}")
+    if counts.get("CONFLICT"):
+        print(f"[merge-plan] ⚠ {counts['CONFLICT']} 个同名冲突默认不处理；"
+              f"需要保留两份可重跑 --on-conflict rename")
+    print(f"[merge-plan] 报告 → {out}")
+    print("[merge-plan] 人工审核后执行：pan-cleaner baidu merge-apply <plan.csv> [--dry-run]\n")
+
+
+def _merge_root_from_path(path: str, rel: str):
+    """由 source_path/target_path 和 relative_path 反推根目录。"""
+    p = _norm_remote_path(path)
+    suffix = "/" + rel
+    if not p.endswith(suffix):
+        return None
+    return _norm_remote_path(p[:-len(suffix)] or "/")
+
+
+def _validate_merge_plan(rows: list[dict]) -> dict:
+    """校验合并计划 CSV 的结构、路径安全性与重复目标，返回解析后的行。"""
+    if not rows:
+        return {"source_root": "", "target_root": "", "rows": []}
+
+    for r in rows:
+        missing = [k for k in MERGE_REQUIRED if k not in r]
+        if missing:
+            raise SystemExit(f"[ERROR] merge plan CSV 缺少列: {', '.join(missing)}")
+
+    source_roots, target_roots = set(), set()
+    exe_targets, exe_sources = set(), set()
+    parsed = []
+
+    for r in rows:
+        rel = (r.get("relative_path") or "").strip()
+        if (not rel or rel.startswith("/")
+                or any(part in ("", ".", "..") for part in rel.split("/"))):
+            raise SystemExit(f"[ERROR] merge plan 中非法 relative_path: {rel!r}")
+        action = (r.get("action") or "").strip()
+        if action not in MERGE_ACTIONS:
+            raise SystemExit(f"[ERROR] merge plan 中出现非法 action: {action} @ {rel}")
+
+        source_path = _norm_remote_path(r.get("source_path") or "")
+        target_path = _norm_remote_path(r.get("target_path") or "")
+        if not source_path or not target_path:
+            raise SystemExit(f"[ERROR] merge plan 中 path 为空: {rel}")
+
+        src_root = (r.get("source_root") or "").strip() or _merge_root_from_path(source_path, rel)
+        if not src_root:
+            raise SystemExit(f"[ERROR] source_path 与 relative_path 不匹配: {source_path} / {rel}")
+        src_root = _norm_remote_path(src_root)
+
+        tgt_root = (r.get("target_root") or "").strip()
+        if tgt_root:
+            tgt_root = _norm_remote_path(tgt_root)
+        elif action == "RENAME":
+            raise SystemExit(f"[ERROR] RENAME 行缺少 target_root 列，无法校验: {rel}")
+        else:
+            tgt_root = _merge_root_from_path(target_path, rel)
+        if not tgt_root:
+            raise SystemExit(f"[ERROR] target_path 与 relative_path 不匹配: {target_path} / {rel}")
+
+        if source_path != f"{src_root}/{rel}":
+            raise SystemExit(f"[ERROR] source_path 与 source_root 不一致: {source_path}")
+        expected_target = f"{tgt_root}/{rel}"
+        if action == "RENAME":
+            parent_rel = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            expected_parent = f"{tgt_root}/{parent_rel}" if parent_rel else tgt_root
+            if target_path.rsplit("/", 1)[0] != expected_parent:
+                raise SystemExit(f"[ERROR] RENAME 目标目录与 relative_path 不一致: {target_path}")
+            if target_path == expected_target:
+                raise SystemExit(f"[ERROR] RENAME 目标路径与原路径相同: {target_path}")
+        elif target_path != expected_target:
+            raise SystemExit(
+                f"[ERROR] target_path 与 target_root/relative_path 不一致: "
+                f"{target_path} != {expected_target}"
+            )
+
+        try:
+            source_fs_id = int(r.get("source_fs_id") or 0)
+            target_fs_id = int(r.get("target_fs_id") or 0)
+            size = int(r.get("size") or 0)
+            target_size = int(r.get("target_size") or 0)
+        except (TypeError, ValueError):
+            raise SystemExit(f"[ERROR] merge plan 中 fs_id/size 不是整数: {rel}")
+        if action in ("MOVE", "RENAME") and source_fs_id <= 0:
+            raise SystemExit(f"[ERROR] {action} 行缺少 source_fs_id: {rel}")
+        if action == "RENAME" and target_fs_id <= 0:
+            raise SystemExit(f"[ERROR] RENAME 行缺少 target_fs_id（冲突文件）: {rel}")
+
+        if action in MERGE_EXEC_ACTIONS:
+            if target_path in exe_targets:
+                raise SystemExit(f"[ERROR] merge plan 中目标路径重复: {target_path}")
+            if source_path in exe_sources:
+                raise SystemExit(f"[ERROR] merge plan 中源路径重复: {source_path}")
+            exe_targets.add(target_path)
+            exe_sources.add(source_path)
+
+        source_roots.add(src_root)
+        target_roots.add(tgt_root)
+        parsed.append({
+            "relative_path": rel,
+            "action": action,
+            "source_path": source_path,
+            "target_path": target_path,
+            "size": size,
+            "md5": r.get("md5") or "",
+            "reason": r.get("reason") or "",
+            "source_fs_id": source_fs_id,
+            "target_fs_id": target_fs_id,
+            "target_size": target_size,
+            "target_md5": r.get("target_md5") or "",
+        })
+
+    if len(source_roots) != 1 or len(target_roots) != 1:
+        raise SystemExit(
+            f"[ERROR] merge plan 混入了多个根目录: source={sorted(source_roots)} "
+            f"target={sorted(target_roots)}"
+        )
+    source_root, target_root = source_roots.pop(), target_roots.pop()
+    _merge_roots(source_root, target_root)   # 再走一次相同/嵌套/授权校验
+    return {"source_root": source_root, "target_root": target_root, "rows": parsed}
+
+
+def _merge_exec_items(rows: list[dict], target_root: str) -> list[dict]:
+    """把计划中的 MOVE/RENAME 行转成 filemanager move 所需结构。"""
+    items = []
+    for r in rows:
+        if r["action"] not in ("MOVE", "RENAME"):
+            continue
+        target_path = r["target_path"]
+        dest, name = target_path.rsplit("/", 1) if "/" in target_path else ("/", target_path)
+        items.append({
+            "path": r["source_path"],
+            "fs_id": r["source_fs_id"],
+            "size": r["size"],
+            "md5": r["md5"],
+            "dest": dest or "/",
+            "newname": name,
+            "target_path": target_path,
+            "relative_path": r["relative_path"],
+            "target_fs_id": r["target_fs_id"],
+            "target_size": r["target_size"],
+            "target_md5": r["target_md5"],
+            # target_fs_id 存在时用冲突文件的原路径核对“冲突状态未变”
+            "conflict_path": (
+                f"{target_root}/{r['relative_path']}" if r["target_fs_id"] else ""
+            ),
+        })
+    return items
+
+
+def _merge_meta_matches(meta: dict, item: dict) -> bool:
+    if int(meta.get("size", 0) or 0) != int(item.get("size") or 0):
+        return False
+    want, got = item.get("md5") or "", meta.get("md5") or ""
+    return not (want and got and want != got)
+
+
+def _verify_merge_sources(items: list[dict]) -> tuple[list[dict], list[tuple[dict, str]], list[dict]]:
+    """执行前用 filemetas 复核源文件：仍在原路径且 size/md5 未变。
+
+    若 fs_id 已经位于 target_path（上次执行成功），归入 already，用于幂等重跑。
+    返回 (待移动, [(项, 原因)], 已合并)。
+    """
+    if not items:
+        return [], [], []
+    metas = _filemetas([it["fs_id"] for it in items])
+    valid, changed, already = [], [], []
+    for it in items:
+        meta = metas.get(it["fs_id"])
+        cur = (meta or {}).get("path") or ""
+        if meta is None:
+            changed.append((it, "源文件已不存在"))
+        elif cur == it["target_path"]:
+            if _merge_meta_matches(meta, it):
+                already.append(it)
+            else:
+                changed.append((it, "目标文件已存在但 size/md5 已变化"))
+        elif cur != it["path"]:
+            changed.append((it, f"源路径已变为 {cur}"))
+        elif not _merge_meta_matches(meta, it):
+            changed.append((it, "源文件 size/md5 已变化"))
+        else:
+            valid.append(it)
+    return valid, changed, already
+
+
+def _verify_merge_conflicts(items: list[dict]) -> dict[str, str]:
+    """执行前核对 target 冲突文件仍在原路径且 size/md5 未变。"""
+    need = [it for it in items if it.get("target_fs_id") and it.get("conflict_path")]
+    if not need:
+        return {}
+    metas = _filemetas([it["target_fs_id"] for it in need])
+    bad = {}
+    for it in need:
+        meta = metas.get(it["target_fs_id"])
+        cur = (meta or {}).get("path") or ""
+        if meta is None:
+            bad[it["relative_path"]] = "冲突文件已不存在"
+        elif cur != it["conflict_path"]:
+            bad[it["relative_path"]] = f"冲突文件路径已变为 {cur}"
+        elif int(meta.get("size", 0) or 0) != int(it.get("target_size") or 0):
+            bad[it["relative_path"]] = "冲突文件大小已变化"
+        elif it.get("target_md5") and meta.get("md5") and meta["md5"] != it["target_md5"]:
+            bad[it["relative_path"]] = "冲突文件 md5 已变化"
+    return bad
+
+
+def _confirm_merge_moves(items: list[dict], waits=(2, 6, 12)) -> tuple[list[dict], list[dict]]:
+    """move 后用 filemetas 复核：fs_id 已到 target_path 且 size/md5 一致才算成功。"""
+    if not items:
+        return [], []
+    pending, confirmed = list(items), []
+    for wait in waits:
+        time.sleep(wait)
+        metas = _filemetas([it["fs_id"] for it in pending])
+        nxt = []
+        for it in pending:
+            meta = metas.get(it["fs_id"])
+            ok = (
+                meta is not None
+                and (meta.get("path") or "") == it["target_path"]
+                and _merge_meta_matches(meta, it)
+            )
+            (confirmed if ok else nxt).append(it)
+        pending = nxt
+        if not pending:
+            break
+    return confirmed, pending
+
+
+def _journal_merge(items: list[dict], mode: str = "merge") -> None:
+    """合并成功的 fs_id 立即落盘；只记录已用 filemetas 核实的项。"""
+    if not items:
+        return
+    with open(JOURNAL_FILE, "a", encoding="utf-8") as fp:
+        for it in items:
+            fp.write(json.dumps({
+                "ts": int(time.time()), "mode": mode, "fs_id": it["fs_id"],
+                "path": it["path"], "dest": it.get("dest"),
+                "newname": it.get("newname"), "target_path": it.get("target_path"),
+            }, ensure_ascii=False) + "\n")
+
+
+def _remove_empty_source_dirs(source_root: str) -> tuple[int, list[tuple[str, int, str]]]:
+    """--remove-empty-dirs：由深到浅删除 source 下的空目录，不删 source 根。
+
+    每次删除都用 filemetas 复核；未确认的记入失败清单，不写 journal。
+    """
+    if not source_root or source_root == "/":
+        return 0, []
+    try:
+        items = _list_tree(source_root)
+    except Exception as e:   # 网络/权限问题：不猜、不删
+        print(f"[merge-apply] 无法重新列出 source，跳过空目录清理: {str(e)[:200]}")
+        return 0, []
+
+    dirs, children, nodes = {}, defaultdict(set), []
+    for it in items:
+        p = _norm_remote_path(it.get("path") or "")
+        if not p or p == source_root or _is_trash(p):
+            continue
+        nodes.append(p)
+        if int(it.get("isdir") or 0) == 1:
+            dirs[p] = int(it.get("fs_id", 0) or 0)
+    for p in nodes:
+        parent = p.rsplit("/", 1)[0] or "/"
+        if parent in dirs:
+            children[parent].add(p)
+    for d in dirs:
+        children.setdefault(d, set())
+
+    removed, failed = 0, []
+    leaves = [d for d, ch in children.items() if not ch]
+    leaves.sort(key=lambda p: p.count("/"), reverse=True)
+
+    while leaves:
+        batch, leaves = leaves[:50], leaves[50:]
+        body = [{"path": d, "fs_id": dirs[d]} for d in batch if d in dirs]
+        if not body:
+            continue
+        try:
+            _filemanager("delete", body)
+            confirmed, unconfirmed = _confirm_applied("delete", body, [])
+        except Exception as e:
+            failed.extend((it["path"], it["fs_id"], f"删除空目录失败: {str(e)[:120]}") for it in body)
+            continue
+        _journal_merge(confirmed, "merge-rmdir")
+        for it in confirmed:
+            removed += 1
+            d = it["path"]
+            dirs.pop(d, None)
+            children.pop(d, None)
+            parent = d.rsplit("/", 1)[0] or "/"
+            if parent in children:
+                children[parent].discard(d)
+                if not children[parent] and parent != source_root and parent in dirs:
+                    leaves.append(parent)
+        for it in unconfirmed:
+            failed.append((it["path"], it["fs_id"], "空目录删除未确认（可能仍非空）"))
+    return removed, failed
+
+
+def _flush_merge_failed(failed: list[tuple[dict, str]], changed: list[tuple[dict, str]]) -> None:
+    """失败/已变化明细写入既有 FAILED_FILE（列格式与 apply 一致）。"""
+    if not failed and not changed:
+        return
+    with open(FAILED_FILE, "w", newline="", encoding="utf-8-sig") as fp:
+        w = csv.writer(fp)
+        w.writerow(["reason", "path", "fs_id"])
+        for it, reason in list(changed) + list(failed):
+            w.writerow([reason, it.get("path", ""), it.get("fs_id", "")])
+
+
+def cmd_merge_apply(args):
+    plan_path = args.plan
+    if not os.path.exists(plan_path):
+        raise SystemExit(f"[ERROR] 找不到 merge plan 文件 {plan_path}")
+
+    if FAILED_FILE.exists():
+        try:
+            FAILED_FILE.unlink()
+        except OSError:
+            pass
+
+    with open(plan_path, encoding="utf-8-sig") as fp:
+        rows = list(csv.DictReader(fp))
+    info = _validate_merge_plan(rows)
+    source_root, target_root = info["source_root"], info["target_root"]
+    parsed = info["rows"]
+    if not parsed:
+        print("[merge-apply] 计划为空，退出。")
+        return
+
+    mkdirs = [r for r in parsed if r["action"] == "MKDIR"]
+    moves = [r for r in parsed if r["action"] in ("MOVE", "RENAME")]
+    conflicts = [r for r in parsed if r["action"] == "CONFLICT"]
+    sames = [r for r in parsed if r["action"] == "SKIP_SAME"]
+    items = _merge_exec_items(moves, target_root)
+
+    print(f"[merge-apply] source={source_root}  target={target_root}")
+    print(f"[merge-apply] 计划：MKDIR={len(mkdirs)} MOVE/RENAME={len(items)} "
+          f"SKIP_SAME={len(sames)} CONFLICT={len(conflicts)}")
+    if conflicts:
+        print(f"[merge-apply] ⚠ {len(conflicts)} 个同名冲突不会执行，需人工处理")
+
+    if not mkdirs and not items:
+        print("[merge-apply] 没有可执行行（全部跳过/冲突），退出。")
+        return
+
+    if getattr(args, "dry_run", False):
+        print("[dry-run] 正在用 filemetas 复核源文件与冲突状态…")
+        ready_n, changed_n, already_n = 0, 0, 0
+        for i in range(0, len(items), 50):
+            valid, changed, already = _verify_merge_sources(items[i:i + 50])
+            changed_n += len(changed)
+            already_n += len(already)
+            bad_conf = _verify_merge_conflicts(valid)
+            changed_n += len(bad_conf)
+            ready_n += len(valid) - len(bad_conf)
+        print(f"[dry-run] 可移动 {ready_n} 个；执行前已变化/不可执行 {changed_n} 个；"
+              f"之前已合并 {already_n} 个；将创建目录 {len(mkdirs)} 个")
+        if getattr(args, "remove_empty_dirs", False):
+            print("[dry-run] 已指定 --remove-empty-dirs：正式执行时会清理 source 下空目录")
+        print("[dry-run] 本次未实际执行\n")
+        return
+
+    confirm = input("真的执行吗？输入 YES 确认: ").strip()
+    if confirm != "YES":
+        print("[merge-apply] 已取消。")
+        return
+
+    _ensure_dir(target_root)
+    for r in sorted(mkdirs, key=lambda x: (x["relative_path"].count("/"), x["relative_path"])):
+        _ensure_dir(r["target_path"])
+    if mkdirs:
+        print(f"[merge-apply] 已尝试创建 {len(mkdirs)} 个目标目录")
+
+    done = _load_done()
+    if done:
+        print(f"[merge-apply] journal 有 {len(done)} 个历史处理项；本次以云端实际状态为准")
+
+    failed, changed = [], []
+    ok_n, already_n = 0, 0
+
+    try:
+        for i in range(0, len(items), 50):
+            chunk = items[i:i + 50]
+            valid, bad_source, already = _verify_merge_sources(chunk)
+            changed += bad_source
+            already_n += len(already)
+
+            bad_conf = _verify_merge_conflicts(valid)
+            if bad_conf:
+                kept = []
+                for it in valid:
+                    reason = bad_conf.get(it["relative_path"])
+                    if reason:
+                        changed.append((it, reason))
+                    else:
+                        kept.append(it)
+                valid = kept
+            if not valid:
+                continue
+
+            _, reported_bad = _filemanager("move", valid, ondup="fail")
+            # 不轻信 filemanager 返回：用 filemetas 复核真实落点
+            confirmed, unconfirmed = _confirm_merge_moves(valid)
+            _journal_merge(confirmed)
+            ok_n += len(confirmed)
+            err_map = {it["path"]: err for it, err in reported_bad}
+            for it in unconfirmed:
+                failed.append((it, f"errno={err_map.get(it['path'], '未确认')}"))
+
+            if not confirmed:
+                _flush_merge_failed(failed, changed)
+                first = unconfirmed[0] if unconfirmed else valid[0]
+                raise RuntimeError(
+                    f"[API ERROR] 本批 {len(valid)} 条移动后均未确认成功，已中止；"
+                    f"之前成功的批次已写入 journal，修复后重跑同一命令即可续传。"
+                    f"首条: {first['path']} -> {first['target_path']}"
+                )
+            print(f"  [merge-apply] 进度 {min(i + 50, len(items))}/{len(items)}  "
+                  f"成功={ok_n} 失败={len(failed)} 已变化={len(changed)} 已合并={already_n}")
+
+        removed_dirs = 0
+        if getattr(args, "remove_empty_dirs", False):
+            removed_dirs, dir_failed = _remove_empty_source_dirs(source_root)
+            for path, fs_id, reason in dir_failed:
+                failed.append(({"path": path, "fs_id": fs_id}, reason))
+            print(f"[merge-apply] 空目录清理：删除 {removed_dirs} 个，"
+                  f"失败/未确认 {len(dir_failed)} 个")
+    finally:
+        _flush_merge_failed(failed, changed)
+
+    print(f"\n[merge-apply 完成] 移动成功 {ok_n}，失败 {len(failed)}，"
+          f"执行前已变化/不可执行 {len(changed)}，之前已合并 {already_n}")
+    if failed or changed:
+        print(f"[merge-apply] 失败/已变化明细 → {FAILED_FILE}")
+        print("[merge-apply] 修复原因后重跑同一命令即可重试（以云端实际状态为准）")
+    print()
+
+
+# --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
 
@@ -1253,6 +1908,10 @@ def build_parser():
             "  pan-cleaner baidu plan --vs-local       # 结合本地索引，标记已下载的云端副本\n"
             "  pan-cleaner baidu apply data/dedupe_plan.csv --mode move\n"
             "  pan-cleaner baidu apply data/dedupe_plan.csv --mode delete --dry-run\n"
+            "  pan-cleaner baidu merge-plan --source /相册备份 --target /相册\n"
+            "  pan-cleaner baidu merge-plan --source /旧 --target /新 --on-conflict rename\n"
+            "  pan-cleaner baidu merge-apply data/baidu/merge_plan.csv --dry-run\n"
+            "  pan-cleaner baidu merge-apply data/baidu/merge_plan.csv --remove-empty-dirs\n"
         ),
     )
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1290,6 +1949,20 @@ def build_parser():
     sp.add_argument("--dry-run", action="store_true",
                     help="只打印，不真正执行（仍会用 filemetas/本地 md5 做真实核对）")
 
+    sp = sub.add_parser("merge-plan", help="对比同账号两个目录，生成合并计划 CSV")
+    sp.add_argument("--source", required=True, help="源目录（合并后内容会移走）")
+    sp.add_argument("--target", required=True, help="目标目录（保留并接收 source 内容）")
+    sp.add_argument("--out", default=None, help="输出 CSV 路径（默认 data/baidu/merge_plan.csv）")
+    sp.add_argument("--on-conflict", choices=["skip", "rename"], default="skip",
+                    help="同名不同内容时：skip=不处理（默认），rename=改名保留两份")
+
+    sp = sub.add_parser("merge-apply", help="读 merge-plan CSV，把 source 文件移动到 target")
+    sp.add_argument("plan", help="merge plan CSV 路径")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="只打印，不移动（仍会用 filemetas 复核源文件与冲突状态）")
+    sp.add_argument("--remove-empty-dirs", action="store_true",
+                    help="移动完成后删除 source 下的空目录（默认保留；不会删 source 根）")
+
     return p
 
 
@@ -1303,6 +1976,8 @@ def main(argv=None):
             "scan":    cmd_scan,
             "plan":    cmd_plan,
             "apply":   cmd_apply,
+            "merge-plan":  cmd_merge_plan,
+            "merge-apply": cmd_merge_apply,
         }[args.cmd](args)
     except KeyboardInterrupt:
         print("\n[interrupted] 已中止；已确认成功的批次已记录，请查看上方输出")
