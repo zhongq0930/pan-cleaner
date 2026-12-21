@@ -13,6 +13,14 @@ baidu.py —— 百度网盘 Provider（pan-cleaner，走开放平台 Xpan API�
   merge-plan   对比同账号下两个目录，生成合并计划 CSV
   merge-apply  读 merge 计划 CSV，把 source 中的文件 move 到 target 对应路径
 
+手动版素材暂存与备份状态管理（不实现下载/上传 API）：
+  staging-init     初始化 <target>/待下载、<target>/已下载，并把已有素材移入已下载
+  staging-scan     扫描待下载区，按 size+md5 去重，重复项移到 _dedupe_trash
+  staging-match    扫描本地下载目录，匹配云端待下载文件并移动到已下载
+  staging-confirm  本地复核通过后删除云端已下载副本；本地缺失则标记已删
+  staging-status   查看状态机统计（可 --check-local 同步本地缺失为已删）
+  backup-merge     合格素材备份区递归合并 + size+md5 去重，保留历史素材
+
 所有 token 和扫描结果都保存在 ./data 目录。
 删除/移动前务必先跑 plan 看报告，apply 会要求二次确认。
 """
@@ -25,6 +33,8 @@ from datetime import datetime
 from urllib.parse import urlencode, parse_qs, urlsplit
 
 import requests
+
+from . import baidu_staging as staging
 
 if getattr(sys, "frozen", False):
     HERE = Path(sys.executable).resolve().parent          # 打包后：exe 所在目录
@@ -1936,6 +1946,124 @@ def cmd_merge_apply(args):
 
 
 # --------------------------------------------------------------------------- #
+# 手动版素材暂存 / 备份状态管理（staging-* / backup-merge）
+# --------------------------------------------------------------------------- #
+
+class _BaiduStagingRemote(staging.RemoteBackend):
+    """把 staging 模块的 RemoteBackend 协议接到既有 Xpan 封装上。"""
+
+    def list_tree(self, root: str) -> list:
+        return _list_tree(root)
+
+    def filemetas(self, fs_ids: list) -> dict:
+        if not fs_ids:
+            return {}
+        return _filemetas([int(x) for x in fs_ids])
+
+    def ensure_dir(self, path: str) -> None:
+        _ensure_dir(path)
+
+    def move_batch(self, items: list) -> tuple:
+        payload = [{
+            "path": it["path"], "fs_id": it["fs_id"],
+            "dest": it["dest"], "newname": it["newname"],
+        } for it in items]
+        _, reported_bad = _filemanager("move", payload, ondup="fail")
+        # 不轻信 filemanager 返回：用 filemetas 核实文件真的落到 target_path
+        confirmed, unconfirmed = _confirm_merge_moves(items)
+        err_map = {it["path"]: err for it, err in reported_bad}
+        failed = [(it, f"errno={err_map.get(it['path'], '未确认')}") for it in unconfirmed]
+        return confirmed, failed
+
+    def delete_batch(self, items: list) -> tuple:
+        payload = [{"path": it["path"], "fs_id": it["fs_id"]} for it in items]
+        _, reported_bad = _filemanager("delete", payload)
+        confirmed, unconfirmed = _confirm_applied("delete", payload, _load_trash_roots())
+        err_map = {it["path"]: err for it, err in reported_bad}
+        failed = [(it, f"errno={err_map.get(it['path'], '未确认')}") for it in unconfirmed]
+        return confirmed, failed
+
+
+def _staging_service(dry_run: bool = False) -> staging.StagingService:
+    # dry-run 且状态库尚不存在时用内存库，避免仅预览就创建 data/baidu/staging.db
+    db_path = staging.STAGING_DB_FILE
+    if dry_run and not Path(db_path).exists():
+        db_path = ":memory:"
+    return staging.StagingService(_BaiduStagingRemote(), staging.StagingStore(db_path))
+
+
+def _staging_confirm(args, action: str) -> bool:
+    if getattr(args, "dry_run", False) or getattr(args, "yes", False):
+        return True
+    return input(f"{action}，输入 YES 确认: ").strip() == "YES"
+
+
+def _run_staging(args, fn, action: str):
+    svc = _staging_service(dry_run=getattr(args, "dry_run", False))
+    try:
+        if not _staging_confirm(args, action):
+            print("[staging] 已取消。")
+            return None
+        return fn(svc)
+    finally:
+        svc.close()
+
+
+def cmd_staging_init(args):
+    _run_staging(
+        args,
+        lambda svc: svc.init_target(args.target, dry_run=args.dry_run),
+        f"将把 {args.target} 下、两个状态目录之外的已有素材移动到『已下载』",
+    )
+
+
+def cmd_staging_scan(args):
+    _run_staging(
+        args,
+        lambda svc: svc.scan_pending(args.target, dry_run=args.dry_run),
+        f"将对待下载区 {args.target}/{staging.PENDING_DIRNAME} 做去重并移动重复项",
+    )
+
+
+def cmd_staging_match(args):
+    _run_staging(
+        args,
+        lambda svc: svc.match_local(args.target, args.download_dir, dry_run=args.dry_run),
+        "将通过 size+md5 匹配本地下载目录，并把云端文件移动到『已下载』",
+    )
+
+
+def cmd_staging_confirm(args):
+    _run_staging(
+        args,
+        lambda svc: svc.confirm_delete(args.target, dry_run=args.dry_run),
+        f"将删除 {args.target} 云端『已下载』中经本地复核的文件",
+    )
+
+
+def cmd_staging_status(args):
+    svc = _staging_service(dry_run=not Path(staging.STAGING_DB_FILE).exists())
+    try:
+        data = svc.sync_status(args.target, check_local=args.check_local)
+        svc.print_status(data)
+    finally:
+        svc.close()
+
+
+def cmd_backup_merge(args):
+    def _run(svc):
+        return staging.backup_merge(
+            svc, args.root, sources=args.source, on_conflict=args.on_conflict,
+            dry_run=args.dry_run, report_path=args.out,
+        )
+
+    _run_staging(
+        args, _run,
+        f"将递归合并备份区 {args.root} 并移动重复项到 _dedupe_trash",
+    )
+
+
+# --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
 
@@ -1957,6 +2085,12 @@ def build_parser():
             "  pan-cleaner baidu merge-plan --source /旧 --target /新 --on-conflict rename\n"
             "  pan-cleaner baidu merge-apply data/baidu/merge_plan.csv --dry-run\n"
             "  pan-cleaner baidu merge-apply data/baidu/merge_plan.csv --remove-empty-dirs\n"
+            "  pan-cleaner baidu staging-init --target /seestar/项目A --dry-run\n"
+            "  pan-cleaner baidu staging-scan --target /seestar/项目A\n"
+            "  pan-cleaner baidu staging-match --target /seestar/项目A --download-dir ~/Downloads\n"
+            "  pan-cleaner baidu staging-confirm --target /seestar/项目A --dry-run\n"
+            "  pan-cleaner baidu staging-status --target /seestar/项目A --check-local\n"
+            "  pan-cleaner baidu backup-merge --root /合格素材/项目A --dry-run\n"
         ),
     )
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2015,6 +2149,50 @@ def build_parser():
     sp.add_argument("--remove-empty-dirs", action="store_true",
                     help="移动完成后删除 source 下的空目录（默认保留；不会删 source 根）")
 
+    # ---- 手动版素材暂存 / 备份状态管理 ----
+    sp = sub.add_parser("staging-init",
+                        help="初始化 target 的 待下载/已下载 目录，已有素材移入已下载")
+    sp.add_argument("--target", required=True, help="目标根目录，如 /seestar/项目A")
+    sp.add_argument("--dry-run", action="store_true", help="只列出清单，不改云端/不写状态库")
+    sp.add_argument("--yes", action="store_true", help="跳过 YES 二次确认")
+
+    sp = sub.add_parser("staging-scan",
+                        help="扫描待下载区，按 size+md5 去重并把重复项移到 _dedupe_trash")
+    sp.add_argument("--target", required=True, help="目标根目录，如 /seestar/项目A")
+    sp.add_argument("--dry-run", action="store_true", help="只列出清单，不移动/不写状态库")
+    sp.add_argument("--yes", action="store_true", help="跳过 YES 二次确认")
+
+    sp = sub.add_parser("staging-match",
+                        help="扫描本地下载目录，匹配云端待下载文件并移动到已下载")
+    sp.add_argument("--target", required=True, help="目标根目录，如 /seestar/项目A")
+    sp.add_argument("--download-dir", action="append", required=True,
+                    help="本地下载目录，可重复指定多个")
+    sp.add_argument("--dry-run", action="store_true", help="只匹配并打印，不移动/不写状态库")
+    sp.add_argument("--yes", action="store_true", help="跳过 YES 二次确认")
+
+    sp = sub.add_parser("staging-confirm",
+                        help="本地复核通过后删除云端已下载副本；本地缺失则标记已删")
+    sp.add_argument("--target", required=True, help="目标根目录，如 /seestar/项目A")
+    sp.add_argument("--dry-run", action="store_true", help="只校验并打印，不删除/不写状态库")
+    sp.add_argument("--yes", action="store_true", help="跳过 YES 二次确认")
+
+    sp = sub.add_parser("staging-status",
+                        help="查看 target 的待下载/已下载/已删/已确认删除状态")
+    sp.add_argument("--target", default=None, help="目标根目录；省略则显示全部 target")
+    sp.add_argument("--check-local", action="store_true",
+                    help="检查本地文件是否还在，缺失的已下载记录标记为『已删』")
+
+    sp = sub.add_parser("backup-merge",
+                        help="合格素材备份区递归合并 + size+md5 去重（保留历史素材）")
+    sp.add_argument("--root", required=True, help="备份根目录，如 /合格素材/项目A")
+    sp.add_argument("--source", action="append", default=[],
+                    help="可选：要合并进 root 的额外备份目录，可重复指定")
+    sp.add_argument("--on-conflict", choices=["report", "rename"], default="report",
+                    help="同名不同内容：report=只报告（默认），rename=改名保留两份")
+    sp.add_argument("--out", default=None, help="冲突报告 CSV 路径（默认不写）")
+    sp.add_argument("--dry-run", action="store_true", help="只列出清单，不移动/不写报告")
+    sp.add_argument("--yes", action="store_true", help="跳过 YES 二次确认")
+
     return p
 
 
@@ -2030,6 +2208,12 @@ def main(argv=None):
             "apply":   cmd_apply,
             "merge-plan":  cmd_merge_plan,
             "merge-apply": cmd_merge_apply,
+            "staging-init": cmd_staging_init,
+            "staging-scan": cmd_staging_scan,
+            "staging-match": cmd_staging_match,
+            "staging-confirm": cmd_staging_confirm,
+            "staging-status": cmd_staging_status,
+            "backup-merge": cmd_backup_merge,
         }[args.cmd](args)
     except KeyboardInterrupt:
         print("\n[interrupted] 已中止；已确认成功的批次已记录，请查看上方输出")
