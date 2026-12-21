@@ -12,6 +12,12 @@
   python src/main.py baidu scan --root /
   python src/main.py baidu plan
   python src/main.py baidu apply data/baidu/dedupe_plan.csv --mode move
+  python src/main.py baidu staging-init --target /seestar/项目A --dry-run
+  python src/main.py baidu staging-scan --target /seestar/项目A
+  python src/main.py baidu staging-match --target /seestar/项目A --download-dir ~/Downloads
+  python src/main.py baidu staging-confirm --target /seestar/项目A --dry-run
+  python src/main.py baidu staging-status --target /seestar/项目A --check-local
+  python src/main.py baidu backup-merge --root /合格素材/项目A --dry-run
   python src/main.py local scan D:\\photos
   python src/main.py local plan
   python src/main.py local apply data/local/dedupe_plan.csv --mode move
