@@ -263,6 +263,52 @@ class BaiduScanTest(unittest.TestCase):
         self.assertEqual(meta["scan_file_count"], "1")
         self.assertEqual(meta["scan_trash_skipped"], "1")
 
+    def test_scan_reuse_skips_listall(self):
+        self._seed_old_index()
+        con = baidu.db()
+        con.execute("INSERT OR REPLACE INTO scan_meta VALUES ('scan_root', '/')")
+        con.commit()
+        con.close()
+        calls = []
+
+        def fake(path, start=0, limit=1000):
+            calls.append(path)
+            return {"list": [], "has_more": 0}
+
+        baidu._listall = fake
+        # 根一致且状态 done：--reuse 不应调用 listall，旧索引原样保留
+        text = _quiet(baidu.cmd_scan, Namespace(root="/", reuse=True))
+        self.assertEqual(calls, [])
+        self.assertIn("跳过重新扫描", text)
+        con = sqlite3.connect(baidu.DB_FILE)
+        rows = con.execute("SELECT path FROM files").fetchall()
+        con.close()
+        self.assertEqual(rows, [("/old.mkv",)])
+
+    def test_scan_reuse_falls_back_to_full_scan(self):
+        self._seed_old_index()
+        con = baidu.db()
+        con.execute("INSERT OR REPLACE INTO scan_meta VALUES ('scan_root', '/')")
+        con.commit()
+        con.close()
+        calls = []
+
+        def fake(path, start=0, limit=1000):
+            calls.append(path)
+            return {"list": [dict(path="/new.mkv", fs_id=1, size=10, md5="m", isdir=0)],
+                    "has_more": 0}
+
+        baidu._listall = fake
+        # 扫描根与索引记录不同：--reuse 退化为全量扫描
+        text = _quiet(baidu.cmd_scan, Namespace(root="/other", reuse=True))
+        self.assertEqual(calls, ["/other"])
+        self.assertIn("改为全量扫描", text)
+        con = sqlite3.connect(baidu.DB_FILE)
+        meta = dict(con.execute("SELECT key, value FROM scan_meta").fetchall())
+        con.close()
+        self.assertEqual(meta["scan_root"], "/other")
+        self.assertEqual(meta["scan_status"], "done")
+
     def test_custom_trash_root_filtered(self):
         con = baidu.db()
         con.execute("INSERT OR REPLACE INTO scan_meta VALUES ('trash_roots', ?)",

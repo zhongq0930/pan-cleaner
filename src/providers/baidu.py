@@ -152,17 +152,18 @@ def _request(method: str, url: str, *, ok_errnos: tuple = (), **kwargs) -> dict:
             raise
 
         # TODO(待实测): 以下 errno 集合是经验值，token 失效类（-6/111 等）与配额类
-        # 错误是否应走刷新/长退避需用真实账号核对；21311/31034 的实际触发阈值与
-        # 当前 0.2s 请求间隔、listall 7s 间隔是否足够也需实测。确认前保持行为不变。
+        # 错误是否应走刷新/长退避需用真实账号核对；限流类 errno 的实际触发阈值
+        # 需实测（scan 默认 1s 分页间隔 + 触发后自动放慢 7s 兜底）。确认前保持行为不变。
         # 21311 是 QPS 超限；其他常见 errno 都需要重试
         errno = data.get("errno", 0)
         if errno in (0, None) or errno in ok_errnos:
             return data
-        if errno in (20012, 31034):
+        if errno in (20012, 31034, 21311):
             print(f"  [限速] errno={errno}，等待 60 秒后重试")
             time.sleep(60)
+            _listall_slowdown()
             continue
-        if errno in (-7, -8, -22, 110, 21311):
+        if errno in (-7, -8, -22, 110):
             print(f"  [retry {attempt+1}] errno={errno} data={data}")
             continue
         raise RuntimeError(f"[API ERROR] {data}")
@@ -378,6 +379,26 @@ def _listall(path: str, start: int = 0, limit: int = 1000) -> dict:
     })
 
 
+# listall 分页节奏（秒）：官方文档未给精确 QPS 阈值，仅说明"对异常行为限流"。
+# 单页上限固定 1000 条（API 限制），提速只能靠缩短分页间隔：默认快节奏，
+# 触发限流错误码后自动放慢到官方建议的安全值。
+_LISTALL_FAST = 1.0
+_LISTALL_SAFE = 7.0
+_listall_interval = _LISTALL_FAST
+
+
+def _listall_sleep() -> None:
+    time.sleep(_listall_interval)
+
+
+def _listall_slowdown() -> None:
+    """触发限流后放慢本进程后续所有 listall 分页间隔。"""
+    global _listall_interval
+    if _listall_interval < _LISTALL_SAFE:
+        _listall_interval = _LISTALL_SAFE
+        print(f"  [限速] 分页间隔自动放慢为 {_LISTALL_SAFE}s")
+
+
 def _authorized_paths() -> list[str]:
     """目录授权的 authorized_paths；空列表表示全盘授权或旧 token。"""
     t = load_tokens()
@@ -416,6 +437,27 @@ def cmd_scan(args):
     root = args.root or ENV.get("BD_ROOT", "/")
     limit = 1000
     _check_scope(root)
+
+    global _listall_interval
+    _listall_interval = max(0.0, float(getattr(args, "interval", None) or _LISTALL_FAST))
+
+    # --reuse：云端文件没变时无需重扫，索引里的 md5 仍然有效，秒级完成
+    if getattr(args, "reuse", False):
+        con = db()
+        status = con.execute("SELECT value FROM scan_meta WHERE key='scan_status'").fetchone()
+        sroot = con.execute("SELECT value FROM scan_meta WHERE key='scan_root'").fetchone()
+        if status and status[0] == "done" and sroot and sroot[0] == root:
+            files, dirs = con.execute(
+                "SELECT SUM(is_dir=0), SUM(is_dir=1) FROM files").fetchone()
+            finished = con.execute(
+                "SELECT value FROM scan_meta WHERE key='scan_finished_at'").fetchone()
+            con.close()
+            print(f"[scan --reuse] 索引未过期，跳过重新扫描：根={root} 文件={files} 目录={dirs}"
+                  f" 完成于={finished[0] if finished else '?'}")
+            print("[scan --reuse] 云端有变动时请重跑 scan（不带 --reuse）重建索引\n")
+            return
+        con.close()
+        print("[scan --reuse] 没有可复用的完整索引（或扫描根不同），改为全量扫描")
 
     con = db()
     prev = con.execute("SELECT value FROM scan_meta WHERE key='scan_status'").fetchone()
@@ -482,7 +524,7 @@ def cmd_scan(args):
             if cursor is None:
                 raise RuntimeError("[API ERROR] has_more=1 但响应缺少 cursor")
             start = cursor
-            time.sleep(7)  # 官方建议 listall 每分钟不超过 8–10 次
+            _listall_sleep()   # 默认 1s；触发限流后自动放慢为 7s（官方建议 8–10 次/分）
 
         # 原子切换：旧索引在 swap 之前一直可用
         con.execute("BEGIN")
@@ -1266,7 +1308,7 @@ def _list_tree(root: str) -> list[dict]:
         if cursor is None:
             raise RuntimeError("[API ERROR] has_more=1 但响应缺少 cursor")
         start = cursor
-        time.sleep(7)  # 官方建议 listall 每分钟不超过 8–10 次
+        _listall_sleep()  # 同 scan：默认 1s，触发限流自动放慢
     return items
 
 
@@ -1814,10 +1856,13 @@ def cmd_merge_apply(args):
         print("[dry-run] 本次未实际执行\n")
         return
 
-    confirm = input("真的执行吗？输入 YES 确认: ").strip()
-    if confirm != "YES":
-        print("[merge-apply] 已取消。")
-        return
+    if getattr(args, "yes", False):
+        print("[merge-apply] 已通过 --yes 确认执行")
+    else:
+        confirm = input("真的执行吗？输入 YES 确认: ").strip()
+        if confirm != "YES":
+            print("[merge-apply] 已取消。")
+            return
 
     _ensure_dir(target_root)
     for r in sorted(mkdirs, key=lambda x: (x["relative_path"].count("/"), x["relative_path"])):
@@ -1922,6 +1967,11 @@ def build_parser():
 
     sp = sub.add_parser("scan", help="递归扫描网盘 → SQLite（自动忽略回收目录 _dedupe_trash）")
     sp.add_argument("--root", help="扫描根路径，默认 .env 里的 BD_ROOT")
+    sp.add_argument("--interval", type=float, default=_LISTALL_FAST,
+                    help="listall 分页间隔秒数（默认 %.1fs；官方安全值 %.0fs，触发限流会自动放慢）"
+                         % (_LISTALL_FAST, _LISTALL_SAFE))
+    sp.add_argument("--reuse", action="store_true",
+                    help="云端索引未过期时跳过重新扫描（云端有变动请重跑不带 --reuse）")
 
     sp = sub.add_parser("plan", help="基于 SQLite 索引生成去重 CSV 计划")
     sp.add_argument("--strategy", choices=["shallow", "oldest", "by_path"],
@@ -1958,6 +2008,8 @@ def build_parser():
 
     sp = sub.add_parser("merge-apply", help="读 merge-plan CSV，把 source 文件移动到 target")
     sp.add_argument("plan", help="merge plan CSV 路径")
+    sp.add_argument("--yes", action="store_true",
+                    help="跳过交互确认（用于脚本/自动化）")
     sp.add_argument("--dry-run", action="store_true",
                     help="只打印，不移动（仍会用 filemetas 复核源文件与冲突状态）")
     sp.add_argument("--remove-empty-dirs", action="store_true",
