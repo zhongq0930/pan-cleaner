@@ -1234,10 +1234,13 @@ def cmd_apply(args):
 
     print(f"[apply] 计划 {len(items)} 个，keeper 失效跳过 {len(changed)} 个，"
           f"本次待处理 {len(pending)} 个，mode={args.mode}")
-    confirm = input("真的执行吗？输入 YES 确认: ").strip()
-    if confirm != "YES":
-        print("[apply] 已取消。")
-        return
+    if getattr(args, "yes", False):
+        print("[apply] 已通过 --yes 确认执行")
+    else:
+        confirm = input("真的执行吗？输入 YES 确认: ").strip()
+        if confirm != "YES":
+            print("[apply] 已取消。")
+            return
 
     if args.mode == "move":
         _ensure_dir(target_root)
@@ -2130,6 +2133,8 @@ def build_parser():
                     help="move 模式的目标目录，默认 第一个授权目录/_dedupe_trash")
     sp.add_argument("--allow-delete-local-covered", action="store_true",
                     help="允许对 LOCAL_COVERED 行执行硬删除（默认只允许 move）")
+    sp.add_argument("--yes", action="store_true",
+                    help="跳过交互确认（用于脚本/自动化）")
     sp.add_argument("--dry-run", action="store_true",
                     help="只打印，不真正执行（仍会用 filemetas/本地 md5 做真实核对）")
 
