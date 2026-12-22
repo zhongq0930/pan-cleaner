@@ -844,5 +844,33 @@ class BaiduMergeApplyTest(unittest.TestCase):
             _quiet(baidu.cmd_merge_apply, self._args(plan, dry_run=True))
 
 
+class SeestarIngestTest(unittest.TestCase):
+    """seestar-ingest 的纯函数：目录名型号识别 + 残留副本内容判定。"""
+
+    def test_classify_copies(self):
+        self.assertEqual(baidu._seestar_classify("12-4-3paradox_S50P"), "S50P")
+        self.assertEqual(baidu._seestar_classify("15-3-4Paradox_S30P"), "S30P")
+        self.assertEqual(baidu._seestar_classify("副本 s30p 新"), "S30P")
+
+    def test_classify_rejects_ambiguous_and_unknown(self):
+        self.assertIsNone(baidu._seestar_classify("随手文件夹"))
+        # 同时含两个型号名，无法判定归属
+        self.assertIsNone(baidu._seestar_classify("S30P备份_S50P"))
+        self.assertIsNone(baidu._seestar_classify(""))
+
+    def test_same_at_target(self):
+        keeper = (111, "abc123", 4096)
+        self.assertTrue(baidu._seestar_same_at_target(
+            {"size": 4096, "md5": "abc123"}, keeper))
+        self.assertFalse(baidu._seestar_same_at_target(
+            {"size": 4096, "md5": "other"}, keeper))
+        self.assertFalse(baidu._seestar_same_at_target(
+            {"size": 1, "md5": "abc123"}, keeper))
+        # 缺 md5 不能确认一致，必须保留
+        self.assertFalse(baidu._seestar_same_at_target(
+            {"size": 4096, "md5": ""}, keeper))
+        self.assertFalse(baidu._seestar_same_at_target({"size": 4096}, keeper))
+
+
 if __name__ == "__main__":
     unittest.main()

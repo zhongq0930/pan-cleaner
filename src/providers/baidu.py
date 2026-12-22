@@ -2053,6 +2053,181 @@ def cmd_staging_status(args):
         svc.close()
 
 
+# ---- seestar-ingest：转存目录自动合并 + 残留副本清理 ----
+
+SEESTAR_KEEPERS = ("S50P", "S30P")
+SEESTAR_SKIP_NAMES = {"trash", "_dedupe_trash"} | {k.lower() for k in SEESTAR_KEEPERS}
+SEESTAR_AUDIT_FILE = DATA / "seestar_ingest_audit.jsonl"
+
+
+def _seestar_classify(name: str):
+    """从转存目录名识别所属型号；唯一命中才返回，0 个或多个命中都视为无法识别。"""
+    up = (name or "").upper()
+    hits = [k for k in SEESTAR_KEEPERS if k in up]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _seestar_same_at_target(sfile: dict, keeper: tuple) -> bool:
+    """残留副本与 keeper 条目 (fs_id, md5, size) 是否内容一致。"""
+    smd5 = sfile.get("md5") or ""
+    return (int(sfile.get("size", 0) or 0) == keeper[2]
+            and bool(smd5) and smd5 == keeper[1])
+
+
+def _seestar_audit(rec: dict):
+    try:
+        with open(SEESTAR_AUDIT_FILE, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _seestar_delete_shell(path: str) -> bool:
+    ok, bad = _filemanager("delete", [{"path": path}])
+    if bad:
+        print(f"  [cleanup] {path} 删除失败: {bad}")
+        return False
+    time.sleep(1)
+    try:
+        _listall(path, limit=1)
+        print(f"  [cleanup] {path} 删除后仍可列出（生效延迟），需复查")
+        return False
+    except Exception:
+        print(f"  [cleanup] {path} 空壳已删除并验证")
+        _seestar_audit({"src": path, "rel": "__shell__"})
+        return True
+
+
+def _seestar_cleanup_leftovers(src: str, tgt: str, dry: bool = False) -> int:
+    """删除 src 中与 tgt 同路径同内容(size+md5)的残留副本，src 变空后删壳。
+
+    不按 journal 跳过：同一链接重复转存时文件路径相同，
+    每次删除都以「与正本实时 size+md5 一致」为准，audit 仅作审计。
+    """
+    try:
+        sitems = _list_tree(src)
+    except Exception as e:
+        print(f"  [cleanup] 无法列出 {src}（可能已删除）: {e}")
+        return 0
+    sfiles = [it for it in sitems if int(it.get("isdir") or 0) != 1]
+    if not sfiles:
+        if not dry:
+            _seestar_delete_shell(src)
+        return 0
+
+    tidx = {}
+    for it in _list_tree(tgt):
+        if int(it.get("isdir") or 0) == 1:
+            continue
+        rel = _merge_rel(it.get("path") or "", tgt)
+        if rel:
+            tidx[rel] = (int(it.get("fs_id", 0) or 0),
+                         it.get("md5") or "", int(it.get("size", 0) or 0))
+
+    safe, unsafe = [], []
+    for it in sfiles:
+        rel = _merge_rel(_norm_remote_path(it.get("path") or ""), src)
+        t = tidx.get(rel)
+        if t and _seestar_same_at_target(it, t):
+            safe.append({"path": _norm_remote_path(it["path"]),
+                         "fs_id": int(it.get("fs_id", 0) or 0),
+                         "rel": rel, "tfs": t[0], "tmd5": t[1]})
+        else:
+            unsafe.append(rel)
+    print(f"  [cleanup] 残留 {len(sfiles)} 个：可删 {len(safe)}，"
+          f"与正本不一致/缺 md5 保留 {len(unsafe)}")
+    for rel in unsafe[:5]:
+        print(f"    ⚠ 保留: {rel}")
+    if dry or not safe:
+        return 0
+
+    # 删除前复核 keeper 目标当下仍存在且 md5 一致
+    tm = {}
+    fs_ids = sorted({s["tfs"] for s in safe})
+    for i in range(0, len(fs_ids), 50):
+        tm.update(_filemetas(fs_ids[i:i + 50]))
+    dels = [s for s in safe
+            if tm.get(s["tfs"]) and (tm[s["tfs"]].get("md5") or "") == s["tmd5"]]
+    skip_n = len(safe) - len(dels)
+    if skip_n:
+        print(f"  [cleanup] {skip_n} 个目标已变化，保留")
+
+    ok_n = fail_n = 0
+    for i in range(0, len(dels), 50):
+        batch = dels[i:i + 50]
+        _filemanager("delete", [{"path": d["path"], "fs_id": d["fs_id"]} for d in batch])
+        m2 = _filemetas([d["fs_id"] for d in batch])
+        for d in batch:
+            if d["fs_id"] in m2:
+                fail_n += 1
+            else:
+                ok_n += 1
+                _seestar_audit({"src": src, "rel": d["rel"],
+                                "path": d["path"], "fs_id": d["fs_id"]})
+        print(f"    删除进度 {ok_n + fail_n}/{len(dels)}  成功={ok_n} 未确认={fail_n}")
+
+    _remove_empty_source_dirs(src)
+    left = [it for it in _list_tree(src) if int(it.get("isdir") or 0) != 1]
+    if not left:
+        _seestar_delete_shell(src)
+    else:
+        print(f"  [cleanup] 仍剩 {len(left)} 个文件，保留空壳")
+    return ok_n
+
+
+def cmd_seestar_ingest(args):
+    """自动发现 /seestar 下新转存目录 -> 合并进对应型号正本 -> 清理残留副本。"""
+    root = _norm_remote_path(getattr(args, "root", None) or "/seestar")
+    dry = bool(getattr(args, "dry_run", False))
+    on_conflict = getattr(args, "on_conflict", None) or "rename"
+
+    data = _request("GET", XPAN_FILE, params={
+        "method": "list", "dir": root, "limit": 100, "order": "name", "web": 1,
+    })
+    dirs = [it for it in (data.get("list") or []) if it.get("isdir") == 1]
+
+    pairs, unknown = [], []
+    for it in dirs:
+        name = it.get("server_filename") or (it.get("path") or "").rsplit("/", 1)[-1]
+        if (name or "").lower() in SEESTAR_SKIP_NAMES:
+            continue
+        keeper = _seestar_classify(name)
+        if keeper:
+            pairs.append((it["path"], f"{root}/{keeper}", name))
+        else:
+            unknown.append(name)
+
+    print(f"[seestar-ingest] {root} 下 {len(dirs)} 个目录："
+          f"待合并 {len(pairs)}，跳过保留 {len(unknown)}")
+    for n in unknown:
+        print(f"  ⚠ 无法识别型号，跳过: {n}")
+    if not pairs:
+        print("[seestar-ingest] 没有待合并的转存目录，结束。")
+        return
+
+    moved_total = 0
+    for src, tgt, name in pairs:
+        print(f"\n=== {name} -> {tgt}")
+        plan_path = DATA / f"seestar_ingest_plan_{tgt.rsplit('/', 1)[-1]}.csv"
+        try:
+            cmd_merge_plan(argparse.Namespace(
+                source=src, target=tgt, on_conflict=on_conflict, out=str(plan_path)))
+        except SystemExit as e:
+            print(f"  [ERROR] 生成合并计划失败，跳过该目录: {e}")
+            continue
+        if dry:
+            print("[dry-run] 只生成合并计划，不执行移动/清理")
+            continue
+        try:
+            cmd_merge_apply(argparse.Namespace(
+                plan=str(plan_path), yes=True, dry_run=False, remove_empty_dirs=True))
+        except SystemExit as e:
+            print(f"  [ERROR] 合并执行失败: {e}")
+        moved_total += _seestar_cleanup_leftovers(src, tgt, dry=False)
+
+    print(f"\n[seestar-ingest] 完成。清理残留副本 {moved_total} 个。")
+
+
 def cmd_backup_merge(args):
     def _run(svc):
         return staging.backup_merge(
@@ -2198,6 +2373,15 @@ def build_parser():
     sp.add_argument("--dry-run", action="store_true", help="只列出清单，不移动/不写报告")
     sp.add_argument("--yes", action="store_true", help="跳过 YES 二次确认")
 
+    sp = sub.add_parser("seestar-ingest",
+                        help="自动发现转存目录并合并进 S50P/S30P 正本，清理残留副本")
+    sp.add_argument("--root", default="/seestar",
+                    help="Seestar 根目录（默认 /seestar）")
+    sp.add_argument("--on-conflict", choices=["skip", "rename"], default="rename",
+                    help="同名不同内容：rename=改名保留两份（默认），skip=不处理")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="只生成各合并计划 CSV，不移动不删除")
+
     return p
 
 
@@ -2219,6 +2403,7 @@ def main(argv=None):
             "staging-confirm": cmd_staging_confirm,
             "staging-status": cmd_staging_status,
             "backup-merge": cmd_backup_merge,
+            "seestar-ingest": cmd_seestar_ingest,
         }[args.cmd](args)
     except KeyboardInterrupt:
         print("\n[interrupted] 已中止；已确认成功的批次已记录，请查看上方输出")
