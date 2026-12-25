@@ -743,19 +743,26 @@ class StagingService:
                     r["md5"] = f["md5"]
                 r["size"] = f["size"] if f["size"] else r["size"]
         fixed, no_md5 = self._fill_md5(rows)
-        sizes = {int(r["size"]) for r in rows if r["md5"]}
+        sizes = {int(r["size"]) for r in rows if r["size"]}
         candidates = self._local_candidates(local_dirs, sizes)
 
         # 已下载区现有路径，用于判断目标是否已存在
         dl_files = {f["path"]: f for f in self._files(downloaded)}
         by_hash = defaultdict(list)
+        # 文件名+大小 兜底表：百度网盘的 md5 是私有算法，与本地全文件 md5 不可能相等，
+        # 纯 md5 匹配在真实云盘上永远为 0，因此缺 md5 或 md5 未命中的行按 (文件名, 大小) 兜底
+        by_name_size = defaultdict(list)
         for r in rows:
             if r["md5"]:
                 by_hash[(int(r["size"]), r["md5"])].append(r)
+            by_name_size[(_basename(r["cloud_path"]).lower(), int(r["size"]))].append(r)
         for group in by_hash.values():
+            group.sort(key=lambda r: (_depth(r["cloud_path"], pending), r["cloud_path"]))
+        for group in by_name_size.values():
             group.sort(key=lambda r: (_depth(r["cloud_path"], pending), r["cloud_path"]))
 
         matched, conflicts, hashed = [], [], 0
+        fallback_n = 0
         used_remote = set()
         for lp in candidates:
             try:
@@ -765,10 +772,16 @@ class StagingService:
                 continue
             hashed += 1
             group = by_hash.get((size, md5)) or []
+            how = "md5"
+            if not group:
+                group = by_name_size.get((os.path.basename(lp).lower(), size)) or []
+                how = "文件名+大小"
             row = next((r for r in group if (r["id"] or ("new", r["cloud_path"])) not in used_remote), None)
             if row is None:
                 continue
             used_remote.add(row["id"] or ("new", row["cloud_path"]))
+            if how == "文件名+大小":
+                fallback_n += 1
             rel = rel_path(row["cloud_path"], pending) or _basename(row["cloud_path"])
             dest_dir = join_path(downloaded, posixpath.dirname(rel))
             dest_path = join_path(dest_dir, _basename(row["cloud_path"]))
@@ -778,7 +791,8 @@ class StagingService:
                     item = _trash_item({"path": row["cloud_path"], "fs_id": row["fs_id"],
                                         "size": size, "md5": md5}, pending)
                     matched.append({"row": row, "local_path": lp, "action": "trash",
-                                    "item": item, "local_size": size, "local_md5": md5})
+                                    "item": item, "local_size": size, "local_md5": md5,
+                                    "how": how})
                 else:
                     conflicts.append((row, dest_path, "目标已存在且内容不同"))
                 continue
@@ -786,16 +800,18 @@ class StagingService:
                                "size": size, "md5": md5}, dest_dir,
                               _basename(row["cloud_path"]))
             matched.append({"row": row, "local_path": lp, "action": "move",
-                            "item": item, "local_size": size, "local_md5": md5})
+                            "item": item, "local_size": size, "local_md5": md5,
+                            "how": how})
 
         print(f"[staging-match] target={target}  本地目录={', '.join(local_dirs)}")
         print(f"[staging-match] 待匹配云端文件 {len(rows)} 个（本次补齐 md5 {fixed} 个，"
-              f"缺 md5 {no_md5} 个无法匹配）")
+              f"缺 md5 {no_md5} 个按文件名+大小兜底）")
         print(f"[staging-match] 本地候选（大小命中）{len(candidates)} 个，实际计算 md5 {hashed} 个，"
-              f"匹配成功 {len(matched)} 个")
+              f"匹配成功 {len(matched)} 个（md5 {len(matched) - fallback_n}，"
+              f"文件名+大小兜底 {fallback_n}）")
         for m in matched:
             act = "TRASH" if m["action"] == "trash" else "MOVE"
-            print(f"  {act} {m['row']['cloud_path']} -> {m['item']['target_path']}"
+            print(f"  {act}[{m['how']}] {m['row']['cloud_path']} -> {m['item']['target_path']}"
                   f"  <= {m['local_path']}")
         for row, dest, reason in conflicts:
             print(f"  CONFLICT {row['cloud_path']} -> {dest}：{reason}，跳过")
